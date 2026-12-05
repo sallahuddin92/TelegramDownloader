@@ -5,8 +5,8 @@ import os
 import re
 import glob
 import uuid
+import random
 import logging
-from urllib.parse import urlparse
 from flask import Flask, request, jsonify
 import requests
 import yt_dlp
@@ -25,6 +25,30 @@ DESKTOP_HEADERS = {
     'Accept-Language': 'en-US,en;q=0.9',
 }
 
+
+def load_proxies() -> list:
+    """Load proxies from PROXY, PROXY_LIST, PROXY_LIST_1, PROXY_LIST_2 and normalize http://."""
+    raw_parts = [
+        os.environ.get("PROXY", ""),
+        os.environ.get("PROXY_LIST", ""),
+        os.environ.get("PROXY_LIST_1", ""),
+        os.environ.get("PROXY_LIST_2", ""),
+    ]
+    proxies = []
+    for raw in raw_parts:
+        if not raw:
+            continue
+        for item in raw.replace("\\n", "\n").replace("\n", ",").split(","):
+            p = item.strip()
+            if not p:
+                continue
+            if not p.startswith(("http://", "https://", "socks5://", "socks4://")):
+                p = f"http://{p}"
+            if p not in proxies:
+                proxies.append(p)
+    return proxies
+
+
 def send_telegram_request(method: str, data: dict = None, files: dict = None, timeout: int = 40):
     if not TELEGRAM_BOT_TOKEN:
         logger.error("TELEGRAM_BOT_TOKEN is missing!")
@@ -40,13 +64,15 @@ def send_telegram_request(method: str, data: dict = None, files: dict = None, ti
         logger.error(f"Telegram error {method}: {e}")
         return None
 
+
 def extract_url(text: str) -> str:
     if not text:
         return ""
     m = re.search(r"https?://[^\s]+", text)
     return m.group(0) if m else ""
 
-def resolve_facebook_url(raw_url: str) -> str:
+
+def resolve_facebook_url(raw_url: str, proxy: str = None) -> str:
     url = raw_url.strip().rstrip(").,;!?\"'")
     reel_id = None
     m = re.search(r"/(?:reel|videos)/(\d+)", url) or re.search(r"[?&]v=(\d+)", url)
@@ -54,7 +80,14 @@ def resolve_facebook_url(raw_url: str) -> str:
         reel_id = m.group(1)
     if not reel_id and ("facebook.com/share" in url or "fb.watch" in url):
         try:
-            resp = requests.get(url, headers={'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X)'}, allow_redirects=True, timeout=10)
+            req_proxies = {"http": proxy, "https": proxy} if proxy else None
+            resp = requests.get(
+                url,
+                headers={'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X)'},
+                allow_redirects=True,
+                proxies=req_proxies,
+                timeout=10,
+            )
             m2 = re.search(r"/(?:reel|videos)/(\d+)", resp.url) or re.search(r"[?&]v=(\d+)", resp.url)
             if m2:
                 reel_id = m2.group(1)
@@ -63,6 +96,7 @@ def resolve_facebook_url(raw_url: str) -> str:
     if reel_id:
         return f"https://m.facebook.com/watch/?v={reel_id}"
     return url
+
 
 def handle_message(message: dict):
     chat_id = message.get("chat", {}).get("id")
@@ -87,7 +121,10 @@ def handle_message(message: dict):
         })
         return
 
-    clean_url = resolve_facebook_url(found_url) if "facebook.com" in found_url or "fb.watch" in found_url else found_url
+    proxies = load_proxies()
+    sample_proxy = random.choice(proxies) if proxies else None
+    clean_url = resolve_facebook_url(found_url, proxy=sample_proxy) if ("facebook.com" in found_url or "fb.watch" in found_url) else found_url
+
     keyboard = {
         "inline_keyboard": [
             [
@@ -103,6 +140,7 @@ def handle_message(message: dict):
         "reply_markup": keyboard
     })
 
+
 def handle_callback_query(callback_query: dict):
     cq_id = callback_query.get("id")
     data = callback_query.get("data", "")
@@ -116,7 +154,6 @@ def handle_callback_query(callback_query: dict):
 
     reply_to = bot_message.get("reply_to_message", {})
     target_url = extract_url(bot_message.get("text", "")) or extract_url(reply_to.get("text", ""))
-    clean_target_url = resolve_facebook_url(target_url) if ("facebook.com" in target_url or "fb.watch" in target_url) else target_url
 
     send_telegram_request("editMessageText", {
         "chat_id": chat_id,
@@ -128,21 +165,16 @@ def handle_callback_query(callback_query: dict):
     output_template = f"/tmp/{unique_id}_%(id)s.%(ext)s"
     is_audio = (data == "dl_mp3")
 
-    ydl_opts = {
+    base_ydl_opts = {
         'nocheckcertificate': True,
         'quiet': True,
         'no_warnings': True,
         'max_filesize': MAX_FILESIZE_BYTES,
         'noplaylist': True,
-        'socket_timeout': 30,
+        'socket_timeout': 12,
         'outtmpl': output_template,
         'http_headers': DESKTOP_HEADERS,
     }
-
-    proxy_env = os.environ.get("PROXY", "").strip()
-    if proxy_env:
-        ydl_opts['proxy'] = proxy_env
-        logger.info("Custom proxy enabled for yt-dlp")
 
     po_token_env = os.environ.get("YOUTUBE_PO_TOKEN", "").strip()
     yt_extractor_args = {
@@ -161,23 +193,51 @@ def handle_callback_query(callback_query: dict):
         cookies_path = f"/tmp/{unique_id}_cookies.txt"
         with open(cookies_path, "w", encoding="utf-8") as cf:
             cf.write(cookies_clean)
-        ydl_opts['cookiefile'] = cookies_path
+        base_ydl_opts['cookiefile'] = cookies_path
         logger.info(f"YOUTUBE_COOKIES loaded ({len(cookies_clean)} chars)")
-    else:
-        logger.info("No YOUTUBE_COOKIES found in env")
 
-    ydl_opts['extractor_args'] = {'youtube': yt_extractor_args}
+    base_ydl_opts['extractor_args'] = {'youtube': yt_extractor_args}
 
     if is_audio:
-        ydl_opts['format'] = 'bestaudio/best/b'
+        base_ydl_opts['format'] = 'bestaudio/best/b'
     else:
-        ydl_opts['format'] = 'best[ext=mp4]/bestvideo[ext=mp4]+bestaudio[ext=m4a]/best/b'
+        base_ydl_opts['format'] = 'best[ext=mp4]/bestvideo[ext=mp4]+bestaudio[ext=m4a]/best/b'
+
+    proxies = load_proxies()
+    # Try up to 4 random proxies (or direct connection if none configured)
+    attempts = random.sample(proxies, k=min(4, len(proxies))) if proxies else [None]
 
     downloaded_files = []
     try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(clean_target_url, download=True)
-            video_title = info.get("title", "Downloaded Media")
+        info = None
+        last_err = None
+        for idx, proxy in enumerate(attempts, start=1):
+            ydl_opts = dict(base_ydl_opts)
+            if proxy:
+                ydl_opts['proxy'] = proxy
+                logger.info(f"Attempt {idx}/{len(attempts)} using proxy")
+
+            clean_target_url = (
+                resolve_facebook_url(target_url, proxy=proxy)
+                if ("facebook.com" in target_url or "fb.watch" in target_url)
+                else target_url
+            )
+            try:
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    info = ydl.extract_info(clean_target_url, download=True)
+                break
+            except Exception as e:
+                err_str = str(e)
+                last_err = e
+                if proxy and any(k in err_str for k in ("ProxyError", "timed out", "403", "429", "Unable to connect", "Tunnel connection failed")):
+                    logger.warning(f"Proxy attempt {idx} failed, rotating: {err_str[:120]}")
+                    continue
+                raise
+
+        if info is None:
+            raise last_err or RuntimeError("All proxy attempts failed.")
+
+        video_title = info.get("title", "Downloaded Media")
 
         media_files = [f for f in glob.glob(f"/tmp/{unique_id}_*") if not f.endswith("_cookies.txt")]
         if not media_files:
@@ -204,7 +264,7 @@ def handle_callback_query(callback_query: dict):
         send_telegram_request("editMessageText", {
             "chat_id": chat_id,
             "message_id": bot_msg_id,
-            "text": f"❌ YouTube Error: {str(err)}"
+            "text": f"❌ Download Error: {str(err)}"
         })
 
     finally:
@@ -219,6 +279,7 @@ def handle_callback_query(callback_query: dict):
             except Exception:
                 pass
 
+
 @app.route("/", defaults={"path": ""}, methods=["GET", "POST"])
 @app.route("/<path:path>", methods=["GET", "POST"])
 def webhook_handler(path=""):
@@ -226,7 +287,7 @@ def webhook_handler(path=""):
         return jsonify({
             "status": "healthy",
             "cookies_detected": bool(os.environ.get("YOUTUBE_COOKIES")),
-            "proxy_detected": bool(os.environ.get("PROXY"))
+            "proxy_count": len(load_proxies())
         }), 200
     try:
         update = request.get_json(force=True, silent=True)
@@ -238,6 +299,7 @@ def webhook_handler(path=""):
     except Exception as e:
         logger.error(f"Webhook error: {e}")
     return jsonify({"ok": True}), 200
+
 
 handler = app
 application = app
